@@ -7,34 +7,41 @@ import requests
 from dotenv import load_dotenv
 
 from rally_mcp.tools.GetWorkItem import GetWorkItem
+from rally_mcp.tools.WriteWorkItems import WriteWorkItems
 
 logger = logging.getLogger(__name__)
 
 load_dotenv()
 
 
-class RallyConnection(GetWorkItem):
+class RallyAPIError(RuntimeError):
+    """Raised when Rally returns errors in a response body."""
+
+
+class RallyConnection(GetWorkItem, WriteWorkItems):
     """
     Manages authenticated communication with the Rally REST API v2.0.
 
-    Authentication uses HTTP Basic Auth (username + password) encoded as
-    a Base64 Authorization header, exactly like the Jira MCP server's
-    approach with email + API token.
+    Authentication prefers a Rally API key sent in the ZSESSIONID header.
+    HTTP Basic Auth (username + password) remains available as a fallback.
     """
 
     WSAPI_VERSION = "v2.0"
+    REQUEST_TIMEOUT_SECONDS = 30
 
     def __init__(self):
         self.base_url = os.getenv("RALLY_BASE_URL", "https://rally1.rallydev.com").rstrip("/")
+        self.api_key = os.getenv("RALLY_API_KEY")
         self.username = os.getenv("RALLY_USERNAME")
         self.password = os.getenv("RALLY_PASSWORD")
 
-        if not self.username or not self.password:
+        if not self.api_key and (not self.username or not self.password):
             raise ValueError(
-                "RALLY_USERNAME and RALLY_PASSWORD must be set in the environment."
+                "Set RALLY_API_KEY or both RALLY_USERNAME and RALLY_PASSWORD."
             )
 
         self._session: requests.Session | None = None
+        self._pending_writes: dict = {}
         self.verify_connection()
 
     # ------------------------------------------------------------------
@@ -42,15 +49,19 @@ class RallyConnection(GetWorkItem):
     # ------------------------------------------------------------------
 
     def _get_auth_headers(self) -> dict[str, str]:
-        """Return HTTP headers with Basic Auth credentials."""
-        credentials = base64.b64encode(
-            f"{self.username}:{self.password}".encode()
-        ).decode()
-        return {
-            "Authorization": f"Basic {credentials}",
+        """Return headers using the API key, or Basic Auth when no key is set."""
+        headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        if self.api_key:
+            headers["ZSESSIONID"] = self.api_key
+        else:
+            credentials = base64.b64encode(
+                f"{self.username}:{self.password}".encode()
+            ).decode()
+            headers["Authorization"] = f"Basic {credentials}"
+        return headers
 
     # ------------------------------------------------------------------
     # Session
@@ -95,8 +106,21 @@ class RallyConnection(GetWorkItem):
         url = f"{self.base_url}/slm/webservice/{self.WSAPI_VERSION}/{artifact_type}"
         if object_id:
             url = f"{url}/{object_id}"
+        return self.rally_request_url(url, method=method, params=params, payload=payload)
 
-        logger.debug("%s %s params=%s", method, url, params)
+    def rally_request_url(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        params: dict | None = None,
+        payload: dict | None = None,
+    ) -> dict[str, Any]:
+        """Execute a request against a full Rally WSAPI URL (e.g. a returned _ref)."""
+        if not url.startswith(f"{self.base_url}/slm/webservice/"):
+            raise ValueError("Refusing to call a URL outside the Rally WSAPI.")
+
+        logger.debug("%s %s", method, url)
 
         try:
             response = self._session.request(
@@ -104,6 +128,7 @@ class RallyConnection(GetWorkItem):
                 url,
                 params=params,
                 json=payload,
+                timeout=self.REQUEST_TIMEOUT_SECONDS,
             )
             response.raise_for_status()
         except requests.HTTPError as exc:
@@ -113,7 +138,13 @@ class RallyConnection(GetWorkItem):
         if not response.content:
             return {}
 
-        return response.json()
+        data = response.json()
+        # Write endpoints report failures in the body with HTTP 200.
+        for key in ("OperationResult", "CreateResult"):
+            errors = data.get(key, {}).get("Errors")
+            if errors:
+                raise RallyAPIError(f"Rally rejected the request: {errors}")
+        return data
 
     # ------------------------------------------------------------------
     # Cleanup

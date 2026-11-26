@@ -11,7 +11,7 @@ import mcp.server.stdio
 
 from rally_mcp.server import RallyServer
 
-logging.basicConfig(level=logging.DEBUG)
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
