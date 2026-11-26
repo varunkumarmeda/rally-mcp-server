@@ -1,5 +1,8 @@
 # Rally MCP Server
 
+> Forked from [Data-Engineering-MCP/rally-mcp-server](https://github.com/Data-Engineering-MCP/rally-mcp-server).
+> This fork adds API-key authentication and preview-confirm write tools (create, update, comment, delete).
+
 A [Model Context Protocol](https://modelcontextprotocol.io/) server that lets AI assistants interact with Rally (CA Agile Central).
 
 ## Available Tools
